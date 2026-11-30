@@ -110,7 +110,7 @@
     const rightK = q.opts.findIndex(([a, b]) => a === q.n && b === q.d);
     const opts = [...$('tHtml').querySelectorAll('.tqOpt')];
     idleHand();
-    function idleHand() { clearTimeout(question.t); question.t = setTimeout(() => { if (ok(r)) { speak('Tap the right fraction.', 'Chiku'); handTapOn(opts[tries >= 2 ? rightK : 1]); } }, 9000); }
+    function idleHand() { clearTimeout(question.t); question.t = setTimeout(() => { if (ok(r)) { speak('Tap the right fraction.', 'Chiku'); handTapOn(opts[rightK]); /* always nudge toward the correct card, never a wrong one */ } }, 9000); }
     return new Promise(done => {
       let busy = false;
       opts.forEach((b, k) => b.onclick = async () => {

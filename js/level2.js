@@ -246,7 +246,7 @@
   async function loadRound(i, rid = S2.run) {
     S2.r = i; const r = R();
     S2.parts = Array.from({ length: r.stones }, () => Array(r.d).fill(false));
-    hideHint(); S2.gone = null; S2.tries = 0; S2.wTries = 0; S2.lockAns = false; $('l2keys').classList.remove('lockAns'); S2.firstTries = 0; S2.ghost = false; S2.busy = false; S2.phase = 'uncover';
+    hideHint(); S2.hl = -1; S2.gone = null; S2.tries = 0; S2.wTries = 0; S2.lockAns = false; $('l2keys').classList.remove('lockAns'); S2.firstTries = 0; S2.ghost = false; S2.busy = false; S2.phase = 'uncover';
     $('l2Keys').hidden = true; $('l2Done').hidden = false; $('l2Done').classList.remove('ready'); $('l2Plank').className = '';
     setProgress(); setPlank('', false); $('l2Plank').style.visibility = 'hidden';   // no heading while digging: the plank only appears for writing the answer
     SFX.whoosh(); buildStones(true); updateDone(); setCounter(); $('l2Count').hidden = false; $('l2Chiku').className = 'idle'; hideBubble();
@@ -398,6 +398,7 @@
   }
   function drawWrite() {
     setPlank(writeHTML());
+    if (S2.hl >= 0) { const hb = $('l2Plank').querySelectorAll('.wbox')[S2.hl]; if (hb) hb.classList.add('hl'); }   // keep the hint highlight after redraws
     $('l2Plank').querySelectorAll('.wbox').forEach(x => x.onclick = () => { if (S2.busy) return; SFX.tap(); S2.box = +x.dataset.i; drawWrite(); });
     $('l2keys').querySelector('.go').textContent = S2.lockAns || S2.box === S2.vals.length - 1 ? 'OK' : 'Next';
   }
@@ -473,20 +474,41 @@
     if (swapped) { oops(wb, 'Top and bottom are swapped!', true); say('Careful, the top and bottom are swapped!', 'bad'); return; }
     oops(wb, undefined, true);
     if (S2.wTries === 1) { say('Oops! Try again.', 'bad'); return; }
-    hintCard(r.give === 'mix' && r.ask !== 'mix' ? `Bottom: parts in <b>1 whole</b> gem (${r.d}). Top: count <b>all</b> the gem parts.` : `Whole number: count the <b>whole</b> ${gemName()}. Top: the extra parts. Bottom: parts in 1 whole (${r.d}).`);
-    S2.busy = true; setLabels(true);
     if (r.ask === 'mix') {
-      // count the whole gems, then the extra parts
-      const stones = [...$('l2Stones').children]; let w = 0;
+      // full guided hint: whole number, then numerator, then denominator — each box lights up while its part is counted
+      hintCard(`<b>Whole number</b>: count the whole ${gemName()}. <b>Top</b>: count the extra parts. <b>Bottom</b>: count the parts in one whole ${gem1()}.`);
+      S2.busy = true; setLabels(true);
+      const box = i => $('l2Plank').querySelectorAll('.wbox')[i], lightBox = i => { S2.hl = i; $('l2Plank').querySelectorAll('.wbox').forEach((b, j) => b.classList.toggle('hl', j === i)); };
+      const badge = (el, n) => { const pr = rel(el), t = document.createElement('div'); t.className = 'cnt'; t.textContent = n; t.style.left = pr.cx + 'px'; t.style.top = (pr.cy - 40) + 'px'; stage.appendChild(t); setTimeout(() => t.remove(), 3500); };
+      const stones = [...$('l2Stones').children];
+      // 1) whole number
+      lightBox(0); await say('First, the whole number. Count the whole gems with me.', 'bad'); if (!alive(rid)) return;
+      let w = 0;
       for (let si = 0; si < r.stones && alive(rid); si++) {
         if (!S2.parts[si].every(Boolean)) continue; w++;
-        stones[si].classList.add('goodglow'); const pr = rel(stones[si]), tag = document.createElement('div'); tag.className = 'cnt'; tag.textContent = w;
-        tag.style.left = pr.cx + 'px'; tag.style.top = (pr.cy - 40) + 'px'; stage.appendChild(tag); setTimeout(() => { tag.remove(); stones[si].classList.remove('goodglow'); }, 3200);
-        SFX.coin(); await speak(`${w} whole`, 'Chiku');
+        stones[si].classList.add('goodglow'); badge(stones[si], w); setTimeout(() => stones[si].classList.remove('goodglow'), 3200);
+        SFX.coin(); await speak(String(w), 'Chiku');
       }
-      if (alive(rid)) await say(`${r.w} whole ${gemsFor(r.w)}. And ${r.n} more ${plur(r.n, 'part', 'parts')} of a gem cut into ${r.d}.`, 'bad');
+      if (!alive(rid)) return;
+      await say(`${r.w} whole ${gemsFor(r.w)}. The whole number is ${r.w}.`, 'bad'); if (!alive(rid)) return;
+      // 2) numerator: the extra parts in the stone that is not complete
+      lightBox(1); await say('Next, the top number. Count the extra parts.', 'bad'); if (!alive(rid)) return;
+      const ps = S2.parts.findIndex(st => st.some(Boolean) && !st.every(Boolean));
+      let n = 0;
+      if (ps >= 0) for (let k = 0; k < r.d && alive(rid); k++) { if (!S2.parts[ps][k]) continue; n++; badge(partEl(ps, k), n); SFX.coin(); await speak(String(n), 'Chiku'); }
+      if (!alive(rid)) return;
+      await say(`${r.n} extra ${plur(r.n, 'part', 'parts')}. The top number is ${r.n}.`, 'bad'); if (!alive(rid)) return;
+      // 3) denominator: the parts that make one whole gem
+      lightBox(2); await say(`Last, the bottom number. Count the parts that make one whole ${gem1()}.`, 'bad'); if (!alive(rid)) return;
+      const ws = S2.parts.findIndex(st => st.every(Boolean));
+      for (let k = 0; k < r.d && alive(rid); k++) { if (ws >= 0) badge(partEl(ws, k), k + 1); SFX.coin(); await speak(String(k + 1), 'Chiku'); }
+      if (!alive(rid)) return;
+      await say(`${r.d} parts make one whole. The bottom number is ${r.d}. Now write the mixed fraction.`, 'bad');
+      lightBox(-1);
       S2.busy = false; idle(true); return;
     }
+    hintCard(r.give === 'mix' ? `Bottom: parts in <b>1 whole</b> gem (${r.d}). Top: count <b>all</b> the gem parts.` : `Whole number: count the <b>whole</b> ${gemName()}. Top: the extra parts. Bottom: parts in 1 whole (${r.d}).`);
+    S2.busy = true; setLabels(true);
     if (r.give === 'mix') await say(`Bottom: parts in <b>1 whole</b> gem (${r.d}). Top: count <b>all</b> the gem parts!`, 'bad');
     else await say(`Whole number: count the <b>whole</b> gems. Top: the extra parts. Bottom: parts in 1 whole (${r.d}).`, 'bad');
     if (!alive(rid)) return;

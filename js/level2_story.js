@@ -294,11 +294,13 @@
     const L = $('l2Ctx'); if (L) L.hidden = true; hush();
     if (skipped) window.L2._start({});
   }
+  let CUR = 'ctx';
   async function play(parts = ['ctx', 'learn', 'list']) {
     const r = ++rid; RUN++; stopIdle(); hush(); closeBoard(); fb(null);
     ['story', 'game', 'tunnel', 'lvl2'].forEach(id => $(id).hidden = true);
     layer();
     for (const p of parts) {
+      CUR = p;
       const ok = await (p === 'ctx' ? context2(r) : p === 'learn' ? learning2(r) : listScene(r));
       if (!ok || !alive(r)) return false;
     }
@@ -308,4 +310,10 @@
   const base = window.L2.start; window.L2._start = base;
   window.L2.start = o => { ac(); if (o && o.intro === false) return base(o); play().then(ok => ok && base(o || {})); };
   window.L2.story = parts => { ac(); return play(parts); };
+  // Back inside the Level 2 story: previous part; from the first part → the last chamber of Level 1
+  window.L2.storyBack = () => {
+    const ALL = ['ctx', 'learn', 'list'], k = ALL.indexOf(CUR);
+    if (k <= 0) { rid++; finish(false); $('game').hidden = false; loadLevel(LEVELS.length - 1); return; }
+    play(ALL.slice(k - 1)).then(ok => ok && base({}));
+  };
 })();

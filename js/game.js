@@ -4,6 +4,33 @@
    (tap → pick number → trace → auto-cut → hammer → share → name it → ride on)
    ===================================================================== */
 'use strict';
+/* ---- pausable clock: while the game is paused (app in background or Pause), every pending timeout waits and
+       continues from the same point afterwards. Installed first so all game code (sleep, effects, steps) uses it. ---- */
+const GPAUSE = { on: false, t0: 0 };
+(function () {
+  const rawSet = window.setTimeout.bind(window), rawClear = window.clearTimeout.bind(window), timers = new Map(); let seq = 0;
+  window.__rawSetTimeout = rawSet;
+  window.setTimeout = (fn, ms = 0, ...args) => {
+    const id = ++seq, t = { fn, args, left: Math.max(0, +ms || 0), start: 0, real: null };
+    const arm = () => { t.start = performance.now(); t.real = rawSet(() => { timers.delete(id); typeof fn === 'function' && fn(...args); }, t.left); };
+    t.arm = arm; timers.set(id, t); if (!GPAUSE.on) arm(); return id;
+  };
+  window.clearTimeout = id => { const t = timers.get(id); if (t) { rawClear(t.real); timers.delete(id); } else rawClear(id); };
+  // intervals skip their ticks while paused
+  const rawSI = window.setInterval.bind(window);
+  window.setInterval = (fn, ms, ...args) => rawSI(() => { if (!GPAUSE.on && typeof fn === 'function') fn(...args); }, ms);
+  // the game clock stops while paused, so time-based motion (tweens, cutter, torch) continues from the same point
+  const rawNow = performance.now.bind(performance); let lost = 0, since = 0;
+  performance.now = () => (GPAUSE.on ? since : rawNow()) - lost;
+  GPAUSE.clockStop = () => { since = rawNow(); };
+  GPAUSE.clockGo = () => { lost += rawNow() - since; };
+  // animation-frame loops wait while paused
+  const rawRAF = window.requestAnimationFrame.bind(window), held = [];
+  window.requestAnimationFrame = cb => rawRAF(() => { if (GPAUSE.on) held.push(cb); else cb(performance.now()); });
+  GPAUSE.flushRAF = () => { const q = held.splice(0); q.forEach(cb => rawRAF(() => cb(performance.now()))); };
+  GPAUSE.freeze = () => { if (GPAUSE.on) return; GPAUSE.clockStop(); GPAUSE.on = true; const now = performance.now(); timers.forEach(t => { if (t.real != null) { rawClear(t.real); t.left = Math.max(0, t.left - (now - t.start)); t.real = null; } }); };
+  GPAUSE.thaw = () => { if (!GPAUSE.on) return; GPAUSE.clockGo(); GPAUSE.on = false; timers.forEach(t => { if (t.real == null) t.arm(); }); GPAUSE.flushRAF(); };
+})();
 const IMG = 'assets/images/';
 const $ = id => document.getElementById(id);
 let SPEED = 1; // dev/test only: <1 speeds up waits
@@ -110,29 +137,51 @@ function pickVoice() {
   voice = vs.find(v => /en-IN/i.test(v.lang)) || vs.find(v => /Google UK English Female|Samantha|Karen|Moira/i.test(v.name)) || vs.find(v => /^en/i.test(v.lang)) || null;
 }
 if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+/* a timeout that does not run while the tab/app is in the background */
+function visibleTimeout(fn, ms) {
+  let left = ms, last = performance.now();
+  const iv = setInterval(() => { const now = performance.now(); if (!document.hidden && !GPAUSE.on) left -= now - last; last = now; if (left <= 0) { clearInterval(iv); fn(); } }, 200);
+}
+const VO = { cur: null };   // the line being spoken: {plain, who, at, fin}
+function sayNow(plain, who, fromChar = 0) {
+  const c = VO.cur; if (!c) return;
+  const part = plain.slice(fromChar); if (!part.trim()) return c.fin();
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(part), p = VOICE[who] || VOICE.Narrator;
+    if (voice) { u.voice = voice; u.lang = voice.lang; } else u.lang = 'en-IN';
+    u.pitch = p.pitch; u.rate = p.rate;
+    u.onend = u.onerror = () => { if (VO.cur === c && !c.paused) c.fin(); };
+    u.onstart = () => lipSync(c.tok, fromChar); u.onboundary = e => { if (!e.name || e.name === 'word') { c.at = fromChar + e.charIndex; lipSync(c.tok, c.at); } };
+    speechSynthesis.speak(u);
+  } catch (e) { c.fin(); }
+}
 function speak(text, who) {
   return new Promise(res => {
     const plain = String(text).replace(/<[^>]+>/g, '').replace(/(\d+)\/(\d+)/g, '$1 by $2').replace(/’/g, "'");
     const est = 900 + plain.length * 58;
     const tok = lipStart(who, plain, (VOICE[who] || VOICE.Narrator).rate);
-    let done = false; const fin = () => { if (!done) { done = true; lipStop(tok); res(); } };
+    let done = false;
+    const c = { plain, who, at: 0, tok, paused: false };
+    const fin = c.fin = () => { if (!done) { done = true; lipStop(tok); if (VO.cur === c) VO.cur = null; res(); } };
     if (muted || !('speechSynthesis' in window)) { setTimeout(fin, est * SPEED); return; }
-    try {
-      speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(plain), p = VOICE[who] || VOICE.Narrator;
-      if (voice) { u.voice = voice; u.lang = voice.lang; } else u.lang = 'en-IN';
-      u.pitch = p.pitch; u.rate = p.rate; u.onend = fin; u.onerror = fin;
-      u.onstart = () => lipSync(tok, 0); u.onboundary = e => { if (!e.name || e.name === 'word') lipSync(tok, e.charIndex); };
-      speechSynthesis.speak(u);
-      setTimeout(fin, est + 4000);
-    } catch (e) { setTimeout(fin, est); }
+    if (VO.cur && VO.cur !== c) { const old = VO.cur; VO.cur = null; old.fin(); }   // a new line replaces the old one
+    VO.cur = c; sayNow(plain, who, 0);
+    visibleTimeout(fin, est + 4000);   // safety net only counts while the game is running
   });
 }
-function hush() { try { speechSynthesis.cancel(); } catch (e) { } }
+VO.pause = () => { const c = VO.cur; if (!c) return; c.paused = true; try { speechSynthesis.cancel(); } catch (e) { } };
+VO.resume = () => {
+  const c = VO.cur; if (!c || !c.paused) return; c.paused = false;
+  // restart at the beginning of the word that was playing
+  let at = c.at; while (at > 0 && /\S/.test(c.plain[at - 1])) at--;
+  sayNow(c.plain, c.who, at);
+};
+function hush() { const c = VO.cur; VO.cur = null; try { speechSynthesis.cancel(); } catch (e) { } if (c) c.fin(); }
 
 /* ===================== CHARACTERS ===================== */
 const PNG = { Chiku: 'characters/chiku.png', Bobo: 'characters/bobo.png', Golu: 'characters/golu.png', Mitthu: 'characters/mitthu.png', Tinku: 'characters/tinku.png' };
-const AVCROP = { Chiku: 'width:250px;left:-112px;top:-22px', Bobo: 'width:230px;left:-62px;top:-28px', Golu: 'width:210px;left:-26px;top:-24px', Mitthu: 'width:255px;left:-72px;top:-28px', Tinku: 'width:250px;left:-62px;top:-34px' };
+const AVCROP = { Chiku: 'width:178px;left:-48px;top:4px', Bobo: 'width:172px;left:-20px;top:2px', Golu: 'width:160px;left:-14px;top:8px', Mitthu: 'width:168px;left:-20px;top:10px', Tinku: 'width:178px;left:-8px;top:8px' };   // whole head inside the circle, centred
 function peekSVG(kind, vb = '0 0 200 200') {
   const eye = (x, y, r = 8) => `<circle cx="${x}" cy="${y}" r="${r}" fill="#24140c"/><circle cx="${x + r * .35}" cy="${y - r * .35}" r="${r * .38}" fill="#fff"/>`;
   const helmet = (col, dark) => `<path d="M40 92 Q100 14 160 92Z" fill="${col}" stroke="${dark}" stroke-width="5" stroke-linejoin="round"/><rect x="30" y="84" width="140" height="18" rx="9" fill="${col}" stroke="${dark}" stroke-width="5"/><circle cx="100" cy="56" r="17" fill="#FFF4C9" stroke="#8A5A0E" stroke-width="5"/><circle cx="100" cy="56" r="28" fill="#FFE38A" opacity=".35"/>`;
@@ -155,7 +204,7 @@ function peekSVG(kind, vb = '0 0 200 200') {
 function pngRig(who, style = '') { const src = IMG + PNG[who]; return `<div class="rigbox" style="${style}"><img src="${src}" alt=""><div class="rigLayer">${rigHTML(src, RIGS[PNG[who]])}</div></div>`; }
 function charFull(who) { return PNG[who] ? pngRig(who) : peekSVG(who); }
 function avatarHTML(who) {
-  if (who === 'Bobo') { const src = IMG + 'characters/avatar_bobo.png'; return `<div class="boboAv rigbox"><img src="${src}" alt=""><div class="rigLayer">${rigHTML(src, RIGS['characters/avatar_bobo.png'])}</div></div>`; }
+  if (false) { /* low-res avatar_bobo.png retired: Bobo uses the same sharp portrait as the others */ const src = IMG + 'characters/avatar_bobo.png'; return `<div class="boboAv rigbox"><img src="${src}" alt=""><div class="rigLayer">${rigHTML(src, RIGS['characters/avatar_bobo.png'])}</div></div>`; }
   return `<div class="slot">${PNG[who] ? pngRig(who, AVCROP[who]) : peekSVG(who, '10 6 180 194')}</div>`;
 }
 
@@ -292,7 +341,7 @@ function rigHTML(src, list) {
   return list.map(r => {
     let h = '';
     r.eyes.forEach(([cx, cy, w, hh]) => { const W = w * 1.18, H = hh * 1.15; h += `<i class="lid" data-lid="${r.who}" style="left:${(cx - W / 2).toFixed(2)}%;top:${(cy - H / 2).toFixed(2)}%;width:${W.toFixed(2)}%;height:${H.toFixed(2)}%;background:${r.lid}"></i>`; });
-    const m = r.mouth;
+    const m = null;   // mouth lip-sync removed everywhere (it distorted the faces); eyes still blink
     if (m && m.type === 'jaw') h += `<i class="jaw" data-mouth="${r.who}" data-type="jaw" data-up="${(m.up / m.h * 100).toFixed(1)}" data-down="${(m.up * .35 / m.h * 100).toFixed(1)}" style="left:${m.x}%;top:${m.y}%;width:${m.w}%;height:${m.h}%;background-image:url('${src}');background-size:${(10000 / m.w).toFixed(2)}% ${(10000 / m.h).toFixed(2)}%;background-position:${(m.x / (100 - m.w) * 100).toFixed(3)}% ${(m.y / (100 - m.h) * 100).toFixed(3)}%"></i>`;
     if (m && m.type === 'draw') h += `<i class="mdraw" data-mouth="${r.who}" data-type="draw" style="left:${m.x - m.w / 2}%;top:${m.y}%;width:${m.w}%;height:${m.h}%"></i>`;
     return h;
@@ -639,7 +688,7 @@ function openCut(g) {
   $('keys').querySelectorAll('.key').forEach(b => b.onclick = () => pickN(+b.dataset.k, b));
   say(speaker, line);
   drawBig(); bindTrace();
-  idle(tut() ? { who: 'Chiku', text: 'Tap a number.', target: () => keyEl(M()) } : { who: speaker, text: 'Pick a number, then trace the lines.', target: () => $('keys') });
+  idle(tut() ? { who: 'Chiku', text: 'Tap a number.', target: () => keyEl(M()) } : { who: speaker, text: 'Pick a number, then trace the lines.', target: () => keyEl(M()) });
 }
 const keyEl = k => $('keys') && $('keys').querySelector(`[data-k="${k}"]`);
 async function pickN(k, btn) {
@@ -701,9 +750,16 @@ function previewCut(k) {
   svg.innerHTML = h;
   const sz = $('board').querySelector('.cutwrap').getBoundingClientRect().width / SCALE;
   const ctr = pc => { let A = 0, X = 0, Y = 0; for (let j = 0; j < pc.length; j++) { const [x0, y0] = pc[j], [x1, y1] = pc[(j + 1) % pc.length], f = x0 * y1 - x1 * y0; A += f; X += (x0 + x1) * f; Y += (y0 + y1) * f; } return A ? [X / (3 * A), Y / (3 * A)] : cent(pc); };
-  map.innerHTML = pcs.map((pc, i) => { const c = ctr(pc), x = (c[0] + 6) / 112 * sz, y = (c[1] + 6) / 112 * sz;
-    return i < m ? `<div class="pf" style="left:${x}px;top:${y}px;animation-delay:${i * .12}s">${miniFace(Lv.crew[i])}</div>`
-                 : `<div class="pf extra" style="left:${x}px;top:${y}px;animation-delay:${i * .12}s">?</div>`; }).join('');
+  // place each face exactly on its piece's centre, using the stone's real on-screen position (not an assumed box size)
+  const wr = $('board').querySelector('.cutwrap').getBoundingClientRect(), CTM = svg.getScreenCTM(), fs = k <= 2 ? 1 : k <= 3 ? .9 : k <= 4 ? .78 : .66;
+  const at = c => { const q = svg.createSVGPoint(); q.x = c[0]; q.y = c[1]; const r = q.matrixTransform(CTM); return [(r.x - wr.left) / SCALE, (r.y - wr.top) / SCALE]; };
+  // size each face to the room inside its piece: never wider than the gap to the nearest cut line or edge
+  const ppu = CTM.a / SCALE;   // stage px per stone unit
+  const room = pc => { const c = ctr(pc); let m = 1e9; for (let j = 0; j < pc.length; j++) { const [ax, ay] = pc[j], [bx, by] = pc[(j + 1) % pc.length], dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1, t = Math.max(0, Math.min(1, ((c[0] - ax) * dx + (c[1] - ay) * dy) / L2)); m = Math.min(m, Math.hypot(c[0] - ax - t * dx, c[1] - ay - t * dy)); } return m * ppu; };
+  map.style.removeProperty('--fs');
+  map.innerHTML = pcs.map((pc, i) => { const [x, y] = at(ctr(pc)), sc = Math.max(.42, Math.min(fs, (room(pc) * 2 - 10) / 86));
+    return i < m ? `<div class="pf" style="left:${x}px;top:${y}px;--fs:${sc.toFixed(2)};animation-delay:${i * .12}s">${miniFace(Lv.crew[i])}</div>`
+                 : `<div class="pf extra" style="left:${x}px;top:${y}px;--fs:${Math.min(1, sc * 1.3).toFixed(2)};animation-delay:${i * .12}s">?</div>`; }).join('');
   document.querySelectorAll('#faceRow .face').forEach((f, i) => { f.classList.toggle('got', i < k); f.classList.toggle('none', i >= k); });
   SFX.chalk();
 }
@@ -764,8 +820,8 @@ function bindTrace() {
     if (!pts) return; const stroke = pts; pts = null; S.active = null;
     let len = 0; for (let k = 1; k < stroke.length; k++) len += Math.hypot(stroke[k][0] - stroke[k - 1][0], stroke[k][1] - stroke[k - 1][1]);
     // the stroke must follow one of the dotted lines (close to it along most of its length)
-    const match = i => {
-      const [A, B] = S.lines[i], dx = B[0] - A[0], dy = B[1] - A[1], L2 = dx * dx + dy * dy, LL = Math.sqrt(L2), TOL = 9;
+    const match = (i, seg) => {
+      const [A, B] = seg || S.lines[i], dx = B[0] - A[0], dy = B[1] - A[1], L2 = dx * dx + dy * dy, LL = Math.sqrt(L2), TOL = 9;
       let near = 0, lo = 1, hi = 0;
       stroke.forEach(([x, y]) => {
         const t = Math.max(0, Math.min(1, ((x - A[0]) * dx + (y - A[1]) * dy) / L2)), d = Math.hypot(x - A[0] - t * dx, y - A[1] - t * dy);
@@ -775,6 +831,11 @@ function bindTrace() {
     };
     let best = -1, bs = 0;
     S.traced.forEach((t, i) => { if (t >= 1) return; const m = match(i); if (m.ok && m.score > bs) { bs = m.score; best = i; } });
+    // halves of a circle or square: a horizontal cut is just as equal as a vertical one — accept either direction
+    if (best < 0 && S.n == 2 && !S.rot && ROT90.has(L().shape)) {
+      const alt = S.lines[0].map(rot90);
+      if (match(0, alt).ok) { S.rot = true; S.lines = cutLines(L().shape, 2); best = 0; }
+    }
     const who = tut() ? 'Bobo' : L().markBy;
     if (best < 0) {
       S.trTries = (S.trTries || 0) + 1; drawBig();
@@ -1158,6 +1219,17 @@ function openName() {
   const rid = RUN; S.busy = true;
   (async () => {
     await say(who, 'Look, these are my gems!'); if (rid !== RUN) return;
+    // reference whole first: show one whole gem cut into equal pieces, label each piece as 1/n, then ask
+    const og = $('onegem'), wf = $('wordFr');
+    if (og) {
+      if (wf) { wf.hidden = false; wf.querySelector('.wfRow').style.visibility = 'hidden'; }
+      og.hidden = false; og.classList.add('pop'); SFX.sparkle();
+      await say(Lv.ask, `One whole ${Lv.gem} is cut into ${S.n} equal pieces.`); if (rid !== RUN) return;
+      const lab = og.nextElementSibling; if (lab) lab.innerHTML = `1 whole = ${S.n} pieces · each piece is <span class="fr"><i>1</i><i>${S.n}</i></span>`;
+      await say(Lv.ask, `So each piece is one ${S.n === 2 ? 'half' : S.n === 3 ? 'third' : S.n === 4 ? 'fourth' : 'piece of ' + S.n} of a ${Lv.gem}: 1/${S.n}.`); if (rid !== RUN) return;
+      if (wf) wf.querySelector('.wfRow').style.visibility = '';
+      if (wf && S.nameTries < 2) wf.querySelector('.wfRow').style.display = 'none';   // the word hint only appears with the hint
+    }
     S.busy = false;
     say(Lv.ask, tut() ? 'How much ruby did Bobo get? Write it as a fraction.' : `How much ${Lv.stuff} did ${who} get? Write it as a fraction.`);
     idle({ who: Lv.ask, text: 'Fill in the boxes.', target: () => $('bxtop') });
@@ -1181,9 +1253,13 @@ async function checkName() {
   if (top == c && bot == m) {
     stopIdle(); hideHint(); S.busy = true; SFX.good(); confetti(30);
     $('frac').style.borderColor = '#3FAF5A'; $('frac').style.background = 'rgba(200,255,200,.6)';
-    const msg = tut() ? `Yes! ${c}/${m}. The top number is bigger, so it’s an improper fraction!`
-      : S.li == LEVELS.length - 1 ? `${c}/${m}! You formed improper fractions in every chamber!` : `${c}/${m}! An improper fraction.`;
-    tip(msg); await say(Lv.ask, msg); if (rid !== RUN) return;
+    // explain the answer: each piece is 1/m of ONE whole gem, so c pieces = c/m of one whole
+    const unit = m == 2 ? 'half' : m == 3 ? 'third' : m == 4 ? 'fourth' : m == 5 ? 'fifth' : m == 6 ? 'sixth' : 'piece';
+    const expl = `Yes! Each piece is 1/${m} of one whole ${Lv.gem}. ${who} has ${c} pieces, so ${who} has ${c}/${m} of one whole ${Lv.gem}.`;
+    tip(''); await say(Lv.ask, expl); if (rid !== RUN) return;
+    const msg = tut() ? `${c}/${m}: the top number is bigger than the bottom, so it is an improper fraction!`
+      : S.li == LEVELS.length - 1 ? `${c}/${m}! You formed improper fractions in every chamber!` : `${c}/${m} is more than one whole: an improper fraction!`;
+    await say(Lv.ask, msg); if (rid !== RUN) return;
     await sleep(600); if (rid !== RUN) return;
     S.busy = false; rideOn(rid); return;
   }
@@ -1215,7 +1291,7 @@ async function checkName() {
 async function showArrows(rid) {
   S.busy = true; stopIdle();
   const og = $('onegem'); og.hidden = false; og.classList.add('pop');
-  const wf = $('wordFr'); if (wf && wf.hidden) { wf.hidden = false; wf.classList.add('pop'); SFX.sparkle(); }
+  const wf = $('wordFr'); if (wf) { const row = wf.querySelector('.wfRow'); if (row) row.style.display = ''; wf.hidden = false; wf.classList.add('pop'); SFX.sparkle(); }
   await sleep(450); if (rid !== RUN || !$('arrows')) return;
   const svg = $('arrows'), base = rel(svg), pt = (el, fx, fy) => { const r = rel(el); return [r.x - base.x + r.w * fx, r.y - base.y + r.h * fy]; };
   const bot = pt($('bxbot'), 0, .5), gem = pt(og, 1, .5), gemB = pt(og, .5, 1), topB = pt($('bxtop'), 0, .5), tp = pt($('tipped'), 1, .5);
@@ -1404,14 +1480,20 @@ let storyTap = null;
 $('story').addEventListener('pointerdown', e => { if (e.target.closest('button')) return; if (storyTap) { const f = storyTap; storyTap = null; hush(); f(); } });
 function waitTap(ms) { return new Promise(res => { const t = setTimeout(() => { storyTap = null; res(); }, ms); storyTap = () => { clearTimeout(t); res(); }; }); }
 function setBg(src, mode) {
-  const a = $('storyBg'), b = $('storyBg2');
+  const a = $('storyBg'), b = $('storyBg2'), url = IMG + 'backgrounds/' + src;
   if (mode === 'cross') {
-    b.src = IMG + 'backgrounds/' + src; b.style.transition = 'none'; b.style.opacity = 0; b.style.transform = 'scale(1.25)'; void b.offsetWidth;
-    b.style.transition = 'opacity .8s ease, transform .8s ease-out'; b.style.opacity = 1; b.style.transform = 'scale(1)';
-    return sleep(850).then(() => { a.src = b.src; a.style.transition = 'none'; a.style.transform = 'none'; void a.offsetWidth; a.style.transition = ''; b.style.transition = 'none'; b.style.opacity = 0; });
+    // smooth crossfade: new picture fades in on top (no zoom), the bottom one is swapped only after it is decoded, then the top is hidden
+    return (async () => {
+      b.getAnimations().forEach(x => x.cancel()); b.style.transition = 'none'; b.style.transform = 'none'; b.style.opacity = 0; b.src = url;
+      try { await b.decode(); } catch (e) { }
+      await b.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 700, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(() => {});
+      a.getAnimations().forEach(x => x.cancel()); a.style.transition = 'none'; a.style.transform = 'none'; a.src = url;
+      try { await a.decode(); } catch (e) { }
+      b.getAnimations().forEach(x => x.cancel()); b.style.opacity = 0;
+    })();
   }
-  a.src = IMG + 'backgrounds/' + src; a.style.transition = 'none'; a.style.transform = 'none'; void a.offsetWidth; a.style.transition = '';
-  return Promise.resolve();
+  a.getAnimations().forEach(x => x.cancel()); a.src = url; a.style.transition = 'none'; a.style.transform = 'none';
+  return a.decode ? a.decode().catch(() => {}) : Promise.resolve();
 }
 function showBubble(s) {
   const b = $('bubble'); const [x, y, w, h] = s.box;
@@ -1443,8 +1525,8 @@ async function caveRide(nextBg, rid) {
   const r1 = rideLayer('story_03b_cave_entrance.jpg', [[83.7, 16, 150], [86, 35, 70], [81, 44.6, 50], [84.5, 49, 40]]);
   r1.classList.add('bob');
   r1.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 700, fill: 'forwards', easing: 'ease-out' });
-  r1.firstChild.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.12)', offset: .55 }, { transform: 'scale(1.75)' }],
-    { duration: 3800, fill: 'forwards', easing: 'cubic-bezier(.45,0,.9,.6)' });
+  r1.firstChild.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.18)' }],
+    { duration: 3800, fill: 'forwards', easing: 'ease-in-out' });
   r1.firstChild.style.transformOrigin = '86% 58%';
   SFX.rumble(7.6); SFX.clack(7.4);
   every(380, () => { dustPuff(560, 930, 3, -1); dustPuff(1050, 900, 3, -1); });
@@ -1456,7 +1538,7 @@ async function caveRide(nextBg, rid) {
   SFX.whoosh();
   r2.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 900, fill: 'forwards', easing: 'ease-in-out' });
   r2.firstChild.style.transformOrigin = '54% 47%';
-  const z = r2.firstChild.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.3)' }], { duration: 4200, fill: 'forwards', easing: 'cubic-bezier(.15,.6,.35,1)' });
+  const z = r2.firstChild.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.08)' }], { duration: 4200, fill: 'forwards', easing: 'cubic-bezier(.15,.6,.35,1)' });
   setTimeout(() => r1.remove(), 1000);
   await sleep(2300); if (!ok()) { stopAll(); r2.remove(); return; }
   r2.classList.remove('fast'); streaks.style.opacity = 0;   // braking
@@ -1467,9 +1549,30 @@ async function caveRide(nextBg, rid) {
   await z.finished.catch(() => {}); if (!ok()) { r2.remove(); return; }
   // 3) reveal the chamber (cart parked by the stones)
   await setBg(nextBg); const a = $('storyBg');
-  a.animate([{ transform: 'scale(1.06)' }, { transform: 'scale(1)' }], { duration: 1100, easing: 'ease-out' });
   const f = r2.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 800, fill: 'forwards', easing: 'ease-in-out' });
   await f.finished.catch(() => {}); r2.remove();
+}
+/* video: Chiku & Bobo ride the cart into the mine and stop by the 3 stones; then crossfade to the stones scene.
+   Returns false if the video cannot play (the drawn cave ride is used instead). */
+function tunnelVideo(nextBg, rid) {
+  return new Promise(async res => {
+    const v = document.createElement('video'); v.className = 'storyVideo'; v.src = 'assets/videos/tunnel_entry.mp4?v=1796032213';
+    v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', ''); v.muted = muted;
+    $('storyRig').before(v);
+    let over = false; const finish = ok => { if (over) return; over = true; res(ok); };
+    const fail = () => { v.remove(); finish(false); };
+    v.onerror = fail;
+    try { await v.play(); } catch (e) { try { v.muted = true; await v.play(); } catch (e2) { return fail(); } }
+    if (rid !== RUN) { v.remove(); return finish(true); }
+    v.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 500, fill: 'forwards' });
+    const watchRun = setInterval(() => { if (rid !== RUN) { clearInterval(watchRun); v.pause(); v.remove(); finish(true); } }, 200);
+    v.onended = async () => {
+      clearInterval(watchRun); if (rid !== RUN) { v.remove(); return finish(true); }
+      await setBg(nextBg);   // the stones scene waits underneath, then the video fades away into it
+      await v.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 900, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(() => {});
+      v.remove(); finish(true);
+    };
+  });
 }
 /* golden rings light up the 3 stones one by one, with a count badge */
 function showStoneRings(list) {
@@ -1493,21 +1596,17 @@ async function runStory(from = 1) {
     $('storyBg').classList.remove('kenburns'); SFX.whoosh();
     await setBg('story_00_mine_outside.jpg', 'cross'); if (myRun !== RUN) return;
     const sb = $('storyBg'); sb.style.transformOrigin = '58% 55%';
-    sb.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.1)' }], { duration: 7000, easing: 'ease-in-out', fill: 'forwards' });
     await Promise.all([speak('There are hidden gems inside the hill! Chiku and Bobo are going gem hunting.', 'Narrator'), sleep(4500)]);
-    sb.getAnimations().forEach(x => x.cancel());
     if (myRun !== RUN) return;
     $('narration').hidden = true;
   }
   for (let i = from; i < STORY.length; i++) {
-    const s = STORY[i]; $('bubble').hidden = true;
+    const s = STORY[i]; $('bubble').hidden = true; window.STORY_I = i;
     const newBg = i === from || s.bg !== STORY[i - 1].bg;
     if (newBg) { rigLayer.classList.add('off'); document.querySelectorAll('.stoneRing').forEach(e => e.remove()); }
     if (i === from && from > 1) { /* jumped here: no entry transition */ }
-    else if (s.enter === 'zoom') {
-      const a = $('storyBg'); a.classList.remove('kenburns'); a.style.transformOrigin = '62% 52%'; a.style.transition = 'transform 1.8s ease-in'; a.style.transform = 'scale(2.2)';
-      SFX.whoosh(); await sleep(700); await setBg(s.bg, 'cross'); a.style.transformOrigin = '';
-    } else if (s.enter === 'cave') { await caveRide(s.bg, myRun); }
+    else if (s.enter === 'zoom') { SFX.whoosh(); await setBg(s.bg, 'cross');   // plain crossfade (no zoom-in jump)
+    } else if (s.enter === 'cave') { if (!(await tunnelVideo(s.bg, myRun))) await caveRide(s.bg, myRun); }
     else if (s.enter === 'whoosh') { SFX.whoosh(); await setBg(s.bg, 'cross'); }
     else if (s.enter === 'cut') { await setBg(s.bg, 'cross'); }
     else if (s.bg !== STORY[i - 1].bg) await setBg(s.bg, 'cross');
@@ -1533,7 +1632,40 @@ function skipStory() {
   $('game').hidden = false; loadLevel(0);
 }
 $('btnSkip').onclick = e => { e.stopPropagation(); SFX.tap(); skipStory(); };
-$('btnPlay').onclick = () => { if ($('btnPlay').dataset.used) return; $('btnPlay').dataset.used = 1; ac(); SFX.tap(); runStory(); };   // one tap only: no double start
+/* title VO on the home screen: browsers allow sound only after the first tap/click/key, so it plays on the first interaction */
+const TITLE_VO = 'Chiku and Bobo’s Gem Hunt!';
+let titleVO = null;
+function playTitleVO() {
+  if (titleVO || $('titleCard').hidden) return titleVO || Promise.resolve();
+  ac(); titleVO = speak(TITLE_VO, 'Narrator'); return titleVO;
+}
+['pointerdown', 'keydown', 'touchstart'].forEach(ev => addEventListener(ev, e => { if (e.target && e.target.closest && e.target.closest('#btnPlay,#devPanel,#devBtn')) return; playTitleVO(); }, { capture: true }));
+/* try to say the title as soon as the home screen is on screen; if the browser blocks audio before any
+   interaction, it plays on the first tap / click / key instead (handled above) */
+function autoTitleVO() {
+  if (titleVO || $('titleCard').hidden || muted || !('speechSynthesis' in window)) return;
+  if (navigator.userActivation && !navigator.userActivation.hasBeenActive && !navigator.userActivation.isActive) {
+    // probe: a silent utterance tells us whether speech is allowed yet
+    let ok = null;
+    try {
+      const u = new SpeechSynthesisUtterance(' '); u.volume = 0;
+      u.onstart = () => { ok = true; }; u.onend = () => { if (ok == null) ok = true; }; u.onerror = e => { ok = e.error === 'not-allowed' ? false : ok; };
+      speechSynthesis.speak(u);
+    } catch (e) { ok = false; }
+    window.__rawSetTimeout(() => { if (ok && !titleVO) playTitleVO(); }, 700);
+    return;
+  }
+  playTitleVO();
+}
+const startTitleVO = () => window.__rawSetTimeout(autoTitleVO, 600);
+if (document.readyState === 'complete') startTitleVO(); else addEventListener('load', startTitleVO, { once: true });
+try { speechSynthesis.addEventListener('voiceschanged', () => { if (!titleVO) startTitleVO(); }, { once: true }); } catch (e) { }
+$('btnPlay').onclick = async () => {
+  if ($('btnPlay').dataset.used) return; $('btnPlay').dataset.used = 1; ac(); SFX.tap();
+  if (!titleVO) await playTitleVO();   // Play was the first tap: say the title, then start the story
+  else await titleVO;                  // title already playing: let it finish first (no cut-off, no overlap)
+  runStory();
+};   // one tap only: no double start
 
 /* ===================== HUD ===================== */
 LEVELS.forEach((l, i) => { const o = document.createElement('option'); o.value = i; o.textContent = `${l.title} · ${l.plural}`; $('jump').appendChild(o); });
@@ -1550,12 +1682,15 @@ setBg(STORY[0].bg); $('storyBg').classList.add('kenburns'); $('titleCard').hidde
 /* instruction panel follows its text: measure the natural width, then animate to it (left side stays put) */
 (function () {
   const vo = $('vo'), line = $('voLine'); if (!vo || !line) return;
-  const MIN = 620, MAX = 1300;
+  const MIN = 620, MAX = 1440;
   let pending = 0;
-  function fitVo() {
+  function fitVo() { vo.style.width = ''; return;   /* fixed size everywhere (no resizing per line) */
     const from = vo.offsetWidth;
     vo.style.transition = 'none'; vo.style.width = 'max-content';
-    const want = Math.max(MIN, Math.min(MAX, vo.offsetWidth));
+    let want = Math.max(MIN, Math.min(MAX, vo.offsetWidth));
+    // text wraps to two lines: shrink the panel to the (balanced) lines so there is no empty strip on the right
+    const sp = line.querySelector('span');
+    if (sp && want >= MAX) { vo.style.width = MAX + 'px'; const pad = vo.offsetWidth - line.clientWidth + (parseFloat(getComputedStyle(line).paddingLeft) + parseFloat(getComputedStyle(line).paddingRight)); want = Math.max(MIN, Math.min(MAX, Math.ceil(sp.getBoundingClientRect().width / SCALE) + pad + 6)); }
     vo.style.width = from + 'px'; void vo.offsetWidth; vo.style.transition = '';
     vo.style.width = want + 'px';
   }
@@ -1570,20 +1705,86 @@ setBg(STORY[0].bg); $('storyBg').classList.add('kenburns'); $('titleCard').hidde
   g.insertAdjacentHTML('beforeend', `<button id="g1Back" class="navBtn" aria-label="Back to the previous chamber"><b>◀</b></button>
     <button id="g1Pause" class="navBtn pz" aria-label="Pause"><i></i><i></i></button>
     <div id="g1Paused" class="pauseOv" hidden><h2>Paused</h2><button class="plankBtn big" id="g1Resume">Resume</button></div>`);
-  const freeze = on => {
-    document.getAnimations().forEach(a => { try { on ? a.pause() : a.play(); } catch (e) { } });
-    document.body.classList.toggle('gamePaused', on);
-  };
-  $('g1Pause').onclick = () => { SFX.tap(); hush(); stopIdle(); handHide(); freeze(true); $('g1Paused').hidden = false; };
-  $('g1Resume').onclick = () => {
-    SFX.tap(); $('g1Paused').hidden = true; freeze(false);
-    // repeat the current instruction so the child knows what to do next
-    const t = $('voLine').textContent.trim(); if (t) speak(t, (L() && L().markBy) || 'Bobo');
-  };
+  // Pause stops everything (steps, voice, sounds, animations) and Resume continues from exactly the same point
+  $('g1Pause').onclick = () => { if (!$('g1Paused').hidden) return; SFX.tap(); handHide(); setTimeout(() => gameFreeze(true), 60); $('g1Paused').hidden = false; };
+  $('g1Resume').onclick = () => { $('g1Paused').hidden = true; gameFreeze(false); SFX.tap(); };
   // Back: previous chamber (chamber 1 → back to the cover)
   $('g1Back').onclick = () => {
-    SFX.tap(); $('g1Paused').hidden = true; freeze(false); hush(); stopIdle(); handHide();
+    SFX.tap(); $('g1Paused').hidden = true; gameFreeze(false); hush(); stopIdle(); handHide();
     if (S.li > 0) return loadLevel(S.li - 1);
     location.href = location.pathname + location.search.replace(/[?&](ch|lvl)=\d+/g, '');
   };
 })();
+
+/* ===================== BACKGROUND: pause everything while hidden, resume from the same point on return ===================== */
+function gameFreeze(on) {
+  if (on) {
+    VO.pause(); GPAUSE.freeze();
+    document.querySelectorAll('video').forEach(v => { if (!v.paused) { v.__bgPaused = true; v.pause(); } });
+    if (AC && AC.state === 'running') AC.suspend();
+    document.getAnimations().forEach(a => { if (a.playState === 'running') { a.__bgPaused = true; try { a.pause(); } catch (e) { } } });
+    document.body.classList.add('gamePaused');
+  } else {
+    document.body.classList.remove('gamePaused');
+    document.getAnimations().forEach(a => { if (a.__bgPaused) { a.__bgPaused = false; try { a.play(); } catch (e) { } } });
+    if (AC && AC.state === 'suspended') AC.resume();
+    GPAUSE.thaw(); VO.resume();
+    document.querySelectorAll('video').forEach(v => { if (v.__bgPaused) { v.__bgPaused = false; v.play().catch(() => {}); } });
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  // a game the child paused by hand stays paused; otherwise it continues by itself when they come back
+  const manual = ['gPaused', 'g1Paused', 'l2Paused'].some(id => $(id) && !$(id).hidden);
+  if (document.hidden) gameFreeze(true);
+  else if (!manual) gameFreeze(false);
+  else { if (AC && AC.state === 'suspended') AC.resume(); }
+});
+
+/* ===================== GLOBAL NAV: Back + Pause on every screen after the cover ===================== */
+(function () {
+  stage.insertAdjacentHTML('beforeend', `<button id="navBack" class="navBtn" aria-label="Back"><b>◀</b></button>
+    <button id="navPause" class="navBtn pz" aria-label="Pause"><i></i><i></i></button>
+    <div id="gPaused" class="pauseOv" hidden><h2>Paused</h2><button class="plankBtn big" id="gResume">Resume</button></div>`);
+  const shown = id => { const e = $(id); return e && !e.hidden; };
+  // where are we?
+  const where = () => {
+    if (!$('titleCard').hidden) return 'cover';
+    if (shown('tunnel') || shown('torch')) return 'ride';
+    if (shown('l2Ctx')) return 'l2story';
+    if (shown('lvl2')) return 'l2';
+    if (shown('game')) return 'l1';
+    if ($('teach')) return 'teach';
+    if (shown('story')) return 'story';
+    return 'other';
+  };
+  const sync = () => { const w = where(), on = !['cover', 'ride', 'other'].includes(w); $('navBack').hidden = !on; $('navPause').hidden = !on; };
+  setInterval(sync, 250); sync();
+  const resetFreeze = () => { $('gPaused').hidden = true; if (GPAUSE.on) gameFreeze(false); };
+  $('navPause').onclick = () => { if (!$('gPaused').hidden) return; SFX.tap(); handHide(); $('gPaused').hidden = false; window.__rawSetTimeout(() => gameFreeze(true), 60); };
+  $('gResume').onclick = () => { $('gPaused').hidden = true; gameFreeze(false); SFX.tap(); };
+  $('navBack').onclick = () => {
+    const w = where(); resetFreeze(); SFX.tap(); hush(); stopIdle(); handHide();
+    if (w === 'l1') return $('g1Back').click();
+    if (w === 'l2') return $('l2Back').click();
+    const teachI = STORY.findIndex(x => x.teach);
+    if (w === 'teach') { window.__teachRun = -1; const T = $('teach'); if (T) T.remove(); return runStory(Math.max(1, teachI - 1)); }   // back to the scene before the lesson
+    if (w === 'story') {
+      const i = window.STORY_I || 1;
+      if (i <= 1) return location.reload();   // first scene → back to the cover
+      return runStory(i - 1);
+    }
+    if (w === 'l2story' && window.L2 && L2.storyBack) return L2.storyBack();
+  };
+})();
+
+/* ===================== CUT DIRECTION: horizontal halves for circle/square stones =====================
+   If the child cuts a 2-piece circle or square stone across instead of down, every picture of that chamber's
+   stones and pieces is turned 90° (the outline looks the same; only the cut direction changes). */
+const ROT90 = new Set(['circle', 'square']);
+const rot90 = ([x, y]) => [100 - y, x];
+const rotOn = (sh, n) => typeof S !== 'undefined' && S && S.rot && n == 2 && ROT90.has(sh) && !$('game').hidden;
+{
+  const _pieces = pieces, _cutLines = cutLines;
+  pieces = (sh, n, ...r) => { const out = _pieces(sh, n, ...r); return rotOn(sh, n) ? out.map(pc => pc.map(rot90)) : out; };
+  cutLines = (sh, n, ...r) => { const out = _cutLines(sh, n, ...r); return rotOn(sh, n) ? out.map(l => l.map(rot90)) : out; };
+}
