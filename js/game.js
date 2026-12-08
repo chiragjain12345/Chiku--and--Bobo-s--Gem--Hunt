@@ -1554,26 +1554,30 @@ async function caveRide(nextBg, rid) {
 }
 /* video: Chiku & Bobo ride the cart into the mine and stop by the 3 stones; then crossfade to the stones scene.
    Returns false if the video cannot play (the drawn cave ride is used instead). */
-function tunnelVideo(nextBg, rid) {
+/* story video: fades in over the current scene, plays once, then dissolves into the next picture.
+   opts.during: a promise (e.g. narration) the scene also waits for; opts.vol: video sound level under the voice.
+   Returns false if the video cannot play, so the drawn version can be used instead. */
+function storyVideo(src, nextBg, rid, opts = {}) {
   return new Promise(async res => {
-    const v = document.createElement('video'); v.className = 'storyVideo'; v.src = 'assets/videos/tunnel_entry.mp4?v=1796032213';
-    v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', ''); v.muted = muted;
+    const v = document.createElement('video'); v.className = 'storyVideo'; v.src = src;
+    v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', ''); v.muted = muted; v.volume = opts.vol ?? 1;
     $('storyRig').before(v);
     let over = false; const finish = ok => { if (over) return; over = true; res(ok); };
     const fail = () => { v.remove(); finish(false); };
     v.onerror = fail;
     try { await v.play(); } catch (e) { try { v.muted = true; await v.play(); } catch (e2) { return fail(); } }
     if (rid !== RUN) { v.remove(); return finish(true); }
-    v.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 500, fill: 'forwards' });
+    v.animate([{ opacity: 0, filter: 'brightness(.6)' }, { opacity: 1, filter: 'none' }], { duration: 700, easing: 'ease-out', fill: 'forwards' });
     const watchRun = setInterval(() => { if (rid !== RUN) { clearInterval(watchRun); v.pause(); v.remove(); finish(true); } }, 200);
-    v.onended = async () => {
-      clearInterval(watchRun); if (rid !== RUN) { v.remove(); return finish(true); }
-      await setBg(nextBg);   // the stones scene waits underneath, then the video fades away into it
-      await v.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 900, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(() => {});
-      v.remove(); finish(true);
-    };
+    const ended = new Promise(r => { v.onended = r; });
+    await Promise.all([ended, opts.during || Promise.resolve()]);
+    clearInterval(watchRun); if (rid !== RUN) { v.remove(); return finish(true); }
+    if (nextBg) await setBg(nextBg);   // next scene waits underneath; the video's last frame dissolves into it
+    await v.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 900, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(() => {});
+    v.remove(); finish(true);
   });
 }
+const tunnelVideo = (nextBg, rid) => storyVideo('assets/videos/tunnel_entry.mp4?v=1796715284', nextBg, rid, { vol: .7 });
 /* golden rings light up the 3 stones one by one, with a count badge */
 function showStoneRings(list) {
   document.querySelectorAll('.stoneRing').forEach(e => e.remove());
@@ -1594,10 +1598,14 @@ async function runStory(from = 1) {
   else {
     /* outside the mine: Chiku & Bobo walk up to the entrance while the narrator speaks (voice only) */
     $('storyBg').classList.remove('kenburns'); SFX.whoosh();
-    await setBg('story_00_mine_outside.jpg', 'cross'); if (myRun !== RUN) return;
-    const sb = $('storyBg'); sb.style.transformOrigin = '58% 55%';
-    await Promise.all([speak('There are hidden gems inside the hill! Chiku and Bobo are going gem hunting.', 'Narrator'), sleep(4500)]);
+    // video: Chiku & Bobo walk up to the mine entrance while the narrator speaks; it dissolves into the first dialogue scene
+    const narr = sleep(900).then(() => myRun === RUN && speak('There are hidden gems inside the hill! Chiku and Bobo are going gem hunting.', 'Narrator'));
+    const played = await storyVideo('assets/videos/intro_walk.mp4?v=1796715284', STORY[1].bg, myRun, { vol: .35, during: narr });
     if (myRun !== RUN) return;
+    if (!played) {   // no video: the old still picture with the narration
+      await setBg('story_00_mine_outside.jpg', 'cross'); if (myRun !== RUN) return;
+      await Promise.all([narr, sleep(4500)]); if (myRun !== RUN) return;
+    }
     $('narration').hidden = true;
   }
   for (let i = from; i < STORY.length; i++) {
